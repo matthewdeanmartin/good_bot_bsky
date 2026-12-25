@@ -1,0 +1,1858 @@
+import { env } from 'cloudflare:workers';
+import { beforeEach, describe, expect, it } from 'vitest';
+import { encode } from 'gpt-tokenizer/encoding/o200k_base';
+import { commitPage, loadCursor } from '../src/cron/pages';
+import { createApp } from '../src/app';
+import { MAX_BYTES } from '../src/bsky/client';
+import type { Fetch } from '../src/bsky/client';
+import { enroll, fakeRead } from './rows';
+import { createSession } from '../src/owner/sessions';
+import { sha256Hex, toB64u } from '../src/util/b64';
+import reader from '../../.agents/skills/good-bot-bsky-reader/SKILL.md';
+import { visible } from '../src/mcp/format';
+import corpus from './support/injection.json';
+
+const origin = 'https://good-bot.test',
+  callback = 'https://dot.example/callback',
+  client = 'good_bot_dot';
+const config = { ...env, MCP_REDIRECT_URI: callback };
+const verifier = 'x'.repeat(64);
+let now = 1000,
+  session = '',
+  token = '';
+const outgoing: string[] = [];
+const calls: { url: URL; method: string; auth: string }[] = [];
+const profile = {
+  id: '1',
+  acct: 'a1.social.example',
+  display_name: '<b>Reader</b>',
+  note: '#nobot',
+  fields: [{ name: 'URL', value: '<script>hidden</script>visible' }],
+};
+const post = {
+  id: '27',
+  visibility: 'public',
+  content: '<p>Hello 🙂</p>',
+  spoiler_text: '',
+  account: profile,
+  poll: { options: [{ title: 'A' }] },
+  media_attachments: [{ description: 'Alt' }],
+};
+let reply: (u: URL) => unknown;
+const upstream: Fetch = (url, init) => {
+  if (typeof init?.body === 'string') outgoing.push(init.body);
+  const u = new URL(url);
+  calls.push({
+    url: u,
+    method: init?.method ?? 'GET',
+    auth: new Headers(init?.headers).get('Authorization') ?? '',
+  });
+  const value = reply(u);
+  return Promise.resolve(value instanceof Response ? value : Response.json(value));
+};
+const app = createApp({ now: () => now, fetch: upstream, read: fakeRead(upstream) });
+const request = (path: string, init: RequestInit = {}) => app.request(origin + path, init, config);
+const owner = (path: string, method = 'GET', body?: unknown, auth = session) =>
+  request('/owner' + path, {
+    method,
+    headers: {
+      Origin: env.OWNER_UI_ORIGIN,
+      Authorization: 'Bearer ' + auth,
+      'Content-Type': 'application/json',
+    },
+    ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+  });
+const audience = (connection: string) => origin + '/mcp/' + connection;
+async function query(connection: string) {
+  const challenge = toB64u(
+    new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(verifier))),
+  );
+  return new URLSearchParams({
+    client_id: client,
+    response_type: 'code',
+    redirect_uri: callback,
+    resource: audience(connection),
+    state: 'preserve',
+    code_challenge_method: 'S256',
+    code_challenge: challenge,
+  });
+}
+const exchange = (fields: Record<string, string>) =>
+  request('/oauth/token', {
+    method: 'POST',
+    body: new URLSearchParams({ client_id: client, resource: audience('look'), ...fields }),
+  });
+async function code(connection = 'look') {
+  const params = await query(connection);
+  const start = await request('/oauth/authorize?' + params.toString());
+  expect(start.headers.get('location')).toBe(
+    env.OWNER_UI_ORIGIN + '/authorize?' + params.toString(),
+  );
+  const result = await owner('/mcp/consent', 'POST', { query: params.toString() });
+  const redirect = new URL((await result.json<{ redirect: string }>()).redirect);
+  expect(redirect.origin + redirect.pathname).toBe(callback);
+  expect(redirect.searchParams.get('state')).toBe('preserve');
+  return {
+    grant_type: 'authorization_code',
+    code: redirect.searchParams.get('code')!,
+    redirect_uri: callback,
+    code_verifier: verifier,
+    resource: audience(connection),
+  };
+}
+async function authenticate(connection = 'look') {
+  const res = await exchange(await code(connection));
+  expect(res.status).toBe(200);
+  return res.json<{ access_token: string; refresh_token: string }>();
+}
+interface Result {
+  tools?: { name: string }[];
+  structuredContent: {
+    rows: Record<string, unknown>[];
+    error?: string;
+    truncated: boolean;
+    cursor?: string;
+  };
+  content: { text: string }[];
+  isError?: boolean;
+}
+async function rpcEnvelope(
+  method: string,
+  params: unknown = {},
+  connection = 'look',
+  access = token,
+) {
+  const response = await request('/mcp/' + connection, {
+    method: 'POST',
+    headers: {
+      Accept: 'application/json, text/event-stream',
+      'Content-Type': 'application/json',
+      ...(access ? { Authorization: 'Bearer ' + access } : {}),
+    },
+    body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }),
+  });
+  expect(response.status).toBe(200);
+  return response.json<{ result: Result }>();
+}
+async function rpc(method: string, params: unknown = {}, connection = 'look', access = token) {
+  const json = await rpcEnvelope(method, params, connection, access);
+  expect(json).toHaveProperty('result');
+  return json.result;
+}
+async function tool(name: string, args: Record<string, unknown> = {}) {
+  const result = await rpc('tools/call', { name, arguments: args });
+  const cap = name === 'thread' && args['mode'] === 'self' ? 8192 : 4096;
+  expect(new TextEncoder().encode(JSON.stringify(result)).length).toBeLessThanOrEqual(cap);
+  expect(JSON.parse(result.content[0]!.text)).toEqual(result.structuredContent);
+  return result.structuredContent;
+}
+beforeEach(async () => {
+  await env.DB.batch(
+    [
+      'couriers',
+      'deliveries',
+      'courier_stops',
+      'mcp_refs',
+      'mcp_grants',
+      'owned_accounts',
+      'owner_sessions',
+      'owner_control',
+    ].map((table) => env.DB.prepare('DELETE FROM ' + table)),
+  );
+  now = 1000;
+  calls.length = 0;
+  session = (await createSession(env.DB, 'owner', 'me.social.example', now)).token;
+  for (const [i, label] of ['a1', 'a2', 'b1'].entries()) {
+    const instance = i === 2 ? 'other.example' : 'social.example';
+    await enroll(
+      {
+        owner: 'owner',
+        instance,
+        accountId: String(i + 1),
+        handle: label + '.' + instance,
+        label,
+        purpose: 'Test',
+      },
+      now,
+    );
+  }
+  reply = (u) => {
+    if (u.pathname.endsWith('/context'))
+      return {
+        ancestors: [{ ...post, id: '26' }],
+        descendants: [{ ...post, id: '28', in_reply_to_id: '27', in_reply_to_account_id: '1' }],
+      };
+    if (u.pathname.includes('/statuses/'))
+      return { ...post, in_reply_to_id: '26', in_reply_to_account_id: '1' };
+    if (u.pathname.endsWith('/relationships')) return [{ following: true }];
+    if (u.pathname === '/api/v1/lists') return [{ id: '8', title: 'Friends', kind: 'list' }];
+    if (u.pathname.includes('/accounts/') && !u.pathname.endsWith('/statuses')) return profile;
+    if (u.pathname.endsWith('/search'))
+      return { accounts: [profile], statuses: [post], hashtags: [{ name: 'tag' }] };
+    return [post];
+  };
+  token = (await authenticate()).access_token;
+});
+const filtered = (filter_action: string, context: string) => [
+  { filter: { title: 'Politics', context: [context], filter_action } },
+];
+it('lists the readable lists of every account and reads one by ref', async () => {
+  reply = (u) => {
+    if (u.pathname !== '/api/v1/lists') return [post];
+    if (u.hostname === 'other.example') return new Response(null, { status: 500 });
+    return Array.from({ length: 12 }, (_, i) => ({
+      id: String(i + 1),
+      title: 'Same name',
+      kind: 'list',
+    }));
+  };
+  const pages = [await tool('read', { source: 'lists' })];
+  while (pages.at(-1)!.cursor)
+    pages.push(await tool('read', { source: 'lists', cursor: pages.at(-1)!.cursor }));
+  const rows = pages.flatMap((p) => p.rows);
+  expect(rows).toHaveLength(25);
+  expect(rows[1]).toMatchObject({
+    via: 'a1',
+    title: { untrusted: 'Same name' },
+    kind: 'list',
+  });
+  expect(rows.filter((r) => r['error'])).toEqual([{ via: 'b1', error: 'unavailable' }]);
+  // Finished accounts are not asked again on later pages.
+  expect(calls.length).toBeLessThanOrEqual(pages.length + 2);
+  const last = rows.at(-2)!;
+  expect(last['via']).toBe('a2');
+  calls.length = 0;
+  // The ref carries its account, so no label is needed.
+  for (const [name, args] of [
+    ['read', { source: last['source'] }],
+    ['digest', { sources: [last['source']] }],
+  ] as const) {
+    expect((await tool(name, args)).rows).toHaveLength(1);
+    expect(calls.at(-1)?.url.href).toContain('social.example/api/v1/timelines/list/12?');
+  }
+  const count = calls.length;
+  expect((await tool('read', { source: last['source'], via: 'a1' })).error).toBe(
+    'forbidden_by_policy',
+  );
+  expect((await tool('read', { source: 'lists', replies: 'none' })).error).toBe(
+    'invalid_arguments',
+  );
+  expect(calls).toHaveLength(count);
+  expect((await tool('read', { source: 'lists', via: 'b1' })).error).toBe('instance_unavailable');
+  await env.DB.prepare(
+    "DELETE FROM bsky_sessions WHERE subject=(SELECT id FROM owned_accounts WHERE label='b1')",
+  ).run();
+  expect((await tool('read', { source: 'lists', via: 'b1' })).error).toBe('insufficient_scope');
+  reply = () => [];
+  expect((await tool('read', { source: 'lists' })).rows).toEqual([
+    { via: 'b1', error: 'insufficient_scope' },
+  ]);
+});
+it('sweeps through the endpoint in one text copy and rejects unsuitable sources', async () => {
+  const mine = { ...post, id: '31', content: 'MINE' };
+  const other = {
+    ...post,
+    id: '30',
+    favourites_count: 4,
+    account: { ...profile, id: '9', acct: 'z.example.com' },
+  };
+  reply = (u) =>
+    u.pathname.endsWith('/lists') ? [{ id: '8', title: 'Friends', kind: 'list' }] : [mine, other];
+  const run = async (args: object) => {
+    const result = await rpc('tools/call', { name: 'sweep', arguments: args });
+    return { ...result, page: JSON.parse(result.content[0]!.text) as Result['structuredContent'] };
+  };
+  const { page, structuredContent } = await run({ sources: ['home', 'list:Friends'], mode: 'top' });
+  expect(structuredContent).toBeUndefined();
+  expect(page.rows).toMatchObject([{ author: { untrusted: 'z.example.com' }, from: [0, 1] }]);
+  expect(JSON.stringify(page)).not.toContain('MINE');
+  expect((await tool('read', { source: 'post:' + String(page.rows[0]!['ref']) })).error).toBe(
+    'instance_unavailable',
+  );
+  for (const sources of [['home', 'home'], ['thread:r_0000000000000000'], []])
+    expect((await run({ sources })).isError).toBe(true);
+  other.spoiler_text = 'food';
+  expect((await run({ mode: 'top', exclude_withheld: true })).page).toMatchObject({
+    rows: [],
+    coverage: { withheld_excluded: 1 },
+  });
+  other.spoiler_text = '';
+  expect((await run({ sources: ['follows'] })).page.error).toBe('invalid_arguments');
+  expect((await run({})).page.rows.length).toBeGreaterThan(0);
+});
+it('applies the owner filters and content warnings in feeds, searches and threads', async () => {
+  const make = (id: string, extra: object) => ({ ...post, id, content: 'SECRET' + id, ...extra });
+  const rows = (context: string) => [
+    make('40', { filtered: filtered('hide', context) }),
+    make('41', { filtered: filtered('warn', context) }),
+    make('42', { spoiler_text: 'food' }),
+    make('43', {
+      content: 'Look',
+      quote: { quoted_status: make('44', { filtered: filtered('hide', context) }) },
+    }),
+    make('45', { reblog: make('46', { filtered: filtered('warn', context) }) }),
+  ];
+  reply = () => rows('home');
+  const feed = await tool('read', { source: 'home' });
+  expect(JSON.stringify(feed)).not.toContain('SECRET');
+  expect(feed).toMatchObject({
+    coverage: { hidden_by_filter: 1 },
+    rows: [
+      { withheld: 'filter', filters: [{ untrusted: 'Politics' }] },
+      { withheld: 'cw', cw: { untrusted: 'food' } },
+      { text: { untrusted: 'Look' }, quote: { withheld: 'filter' } },
+      { kind: 'boost', withheld: 'filter' },
+    ],
+  });
+  reply = () => rows('home').slice(4);
+  expect((await tool('read', { source: 'home' })).rows).toMatchObject([
+    { withheld: 'filter', boost: { withheld: 'filter' } },
+  ]);
+  reply = () => rows('home');
+  expect(JSON.stringify(await tool('digest'))).not.toContain('SECRET');
+  // A match on the boost alone must survive unwrapping, in a digest and discovery.
+  const bare = make('47', { account: { ...profile, id: '9', acct: 'z.example.com', note: '' } });
+  reply = (u) =>
+    u.pathname.endsWith('/relationships')
+      ? [{ id: '9' }]
+      : [make('48', { reblog: bare, filtered: filtered('warn', 'home') })];
+  await env.DB.prepare('UPDATE owned_accounts SET discovery=1').run();
+  const carried = [await tool('digest'), await tool('discover', { seed: 'home' })];
+  expect(carried.map((p) => p.rows.length)).toEqual([1, 1]);
+  expect(JSON.stringify(carried)).not.toContain('SECRET');
+  expect(JSON.stringify(carried).match(/"withheld":"filter"/g)).toHaveLength(2);
+  reply = () => rows('home');
+  // The same filter does not reach places the owner did not choose.
+  expect(JSON.stringify(await tool('read', { source: 'tag:open' }))).toContain('SECRET40');
+  reply = () => ({ statuses: rows('public') });
+  const found = await tool('search', { q: 'x', kind: 'statuses' });
+  expect(JSON.stringify(found)).not.toContain('SECRET');
+  expect(found).toMatchObject({ coverage: { hidden_by_filter: 1 } });
+  // Opening a post by ref is the deliberate "show anyway".
+  const ref = feed.rows[1]!['ref'];
+  const opened = make('42', { spoiler_text: 'food', filtered: filtered('warn', 'thread') });
+  reply = (u) =>
+    u.pathname.endsWith('/context')
+      ? { ancestors: [], descendants: rows('thread').map((s) => ({ ...s, in_reply_to_id: '42' })) }
+      : opened;
+  expect((await tool('read', { source: 'post:' + String(ref) })).rows[0]).toMatchObject({
+    text: { untrusted: 'SECRET42' },
+  });
+  const thread = JSON.stringify(await tool('thread', { ref }));
+  expect(thread).toContain('SECRET42');
+  expect(thread).not.toMatch(/SECRET4[0146]/);
+});
+it('reads trending topics and the feed behind each', async () => {
+  const feed = (n: number) => 'at://did:plc:trends/app.bsky.feed.generator/' + String(n);
+  reply = (u) =>
+    u.pathname.endsWith('/trends/links')
+      ? Array.from({ length: 14 }, (_, i) => ({
+          id: feed(i),
+          title: 'Story <b>' + String(i) + '</b>',
+          description: 'What happened',
+          posts: 7,
+        }))
+      : [post];
+  const pages = [await tool('read', { source: 'trending_topics' })];
+  while (pages.at(-1)!.cursor)
+    pages.push(await tool('read', { source: 'trending_topics', cursor: pages.at(-1)!.cursor }));
+  const rows = pages.flatMap((p) => p.rows);
+  expect(rows).toHaveLength(14);
+  expect(rows[1]).toMatchObject({ title: { untrusted: 'Story 1' }, posts: 7 });
+  const about = rows[1]!['source'];
+  expect((await tool('read', { source: about })).rows).toHaveLength(1);
+  expect(calls.at(-1)!.url.pathname).toBe('/api/v1/timelines/feed/' + feed(1));
+  expect((await tool('digest', { sources: [about] })).rows).toHaveLength(1);
+  expect((await tool('read', { source: 'trending' })).rows).toHaveLength(1);
+  expect((await tool('read', { source: 'trending_topics', replies: 'none' })).error).toBe(
+    'invalid_arguments',
+  );
+  expect((await tool('digest', { sources: ['trending_topics'] })).error).toBe('invalid_arguments');
+});
+it('reads favourites, quotes of a post and list members', async () => {
+  const quoted = { ...post, id: '80', content: 'QUOTED' };
+  reply = (u) => {
+    const max = u.searchParams.get('max_id');
+    if (u.pathname.endsWith('/quotes'))
+      return max
+        ? []
+        : [{ ...post, id: '81', content: 'Disagree', quote: { quoted_status: quoted } }];
+    if (u.pathname.endsWith('/favourites'))
+      return [{ ...post, filtered: filtered('hide', 'home') }];
+    if (u.pathname.endsWith('/lists')) return [{ id: '8', title: 'Friends', kind: 'list' }];
+    if (u.pathname.endsWith('/lists/8/accounts'))
+      return max ? [] : Array.from({ length: 10 }, (_, i) => ({ ...profile, id: String(50 - i) }));
+    return [quoted];
+  };
+  const ref = (await tool('read', { source: 'home' })).rows[0]!['ref'];
+  const quotes = await tool('read', { source: 'quotes:' + String(ref) });
+  expect(quotes.rows).toMatchObject([{ text: { untrusted: 'Disagree' } }]);
+  expect(JSON.stringify(quotes)).not.toContain('QUOTED');
+  expect(quotes.cursor).toBeUndefined();
+  // The owner liked it on purpose, so a later filter does not hide it.
+  expect((await tool('read', { source: 'favourites' })).rows).toHaveLength(1);
+  const list = String((await tool('read', { source: 'lists', via: 'a1' })).rows[0]!['source']);
+  const members = [await tool('read', { source: list.replace('list:', 'members:') })];
+  while (members.at(-1)!.cursor)
+    members.push(
+      await tool('read', {
+        source: list.replace('list:', 'members:'),
+        cursor: members.at(-1)!.cursor,
+      }),
+    );
+  expect(members.flatMap((m) => m.rows)).toHaveLength(10);
+  expect(Object.keys(members[0]!.rows[0]!)).toEqual(['ref', 'handle', 'name']);
+  expect(
+    (await tool('read', { source: list.replace('list:', 'members:'), boosts: 'exclude' })).error,
+  ).toBe('invalid_arguments');
+});
+it('adds counts and link cards only when asked', async () => {
+  const rich = {
+    ...post,
+    favourites_count: 3,
+    quotes_count: 2,
+    card: { url: 'https://news.example/a', title: 'A <i>story</i>', provider_name: 'News' },
+  };
+  const extra = {
+    counts: [3, 0, 0, 2],
+    card: { title: { untrusted: 'A story' }, url: { untrusted: 'https://news.example/a' } },
+  };
+  reply = (u) =>
+    u.pathname.endsWith('/context')
+      ? {}
+      : u.pathname.includes('/statuses/')
+        ? rich
+        : [
+            rich,
+            { ...rich, id: '28', spoiler_text: 'covered' },
+            { ...post, id: '29', reblog: rich },
+          ];
+  const plain = await tool('read', { source: 'home' });
+  for (const key of Object.keys(extra)) expect(plain.rows[0]).not.toHaveProperty(key);
+  const full = await tool('read', { source: 'home', verbose: true });
+  expect(full.rows[0]).toMatchObject(extra);
+  expect(full.rows[1]).toMatchObject({ withheld: 'cw', counts: [3, 0, 0, 2] });
+  expect(full.rows[1]).not.toHaveProperty('card');
+  const ref = plain.rows[0]!['ref'];
+  expect(
+    (await tool('read', { source: 'post:' + String(ref), verbose: true })).rows[0],
+  ).toMatchObject(extra);
+  expect((await tool('thread', { ref, verbose: true })).rows[0]).toMatchObject(extra);
+});
+it('saves the refs of a page together and reuses them exactly', async () => {
+  const quoted = { ...post, id: '900', account: { ...profile, id: '901' } };
+  reply = () =>
+    Array.from({ length: 5 }, (_, i) => ({
+      ...post,
+      id: String(50 - i),
+      in_reply_to_id: '7',
+      in_reply_to_account_id: '8',
+      ...(i ? {} : { quote: { quoted_status: quoted } }),
+    }));
+  let writes = 0;
+  const prepare = env.DB.prepare.bind(env.DB);
+  config.DB = new Proxy(env.DB, {
+    get: (db, key) => {
+      if (key === 'prepare')
+        return (sql: string) => {
+          if (sql.includes('INTO mcp_refs')) writes++;
+          return prepare(sql);
+        };
+      const value: unknown = Reflect.get(db, key);
+      return typeof value === 'function' ? (value.bind(db) as unknown) : value;
+    },
+  });
+  try {
+    const first = await tool('read', { source: 'home' });
+    // One statement for the page and, when there is more, one for its position.
+    expect(writes).toBe(first.cursor ? 2 : 1);
+    expect(first.rows.length).toBeGreaterThan(1);
+    // Refs are stable, distinct per kind and usable.
+    expect((await tool('read', { source: 'home' })).rows).toEqual(first.rows);
+    const row = first.rows[0]!;
+    expect(
+      new Set([row['ref'], row['author_ref'], row['parent_ref'], row['parent_author_ref']]).size,
+    ).toBe(4);
+    reply = () => ({ ...post, id: '50' });
+    expect((await tool('read', { source: 'post:' + String(row['ref']) })).rows).toHaveLength(1);
+  } finally {
+    config.DB = env.DB;
+  }
+});
+it('continues a digest from its saved order with one lookup', async () => {
+  const many = Array.from({ length: 30 }, (_, i) => ({ ...post, id: String(400 - i) }));
+  reply = (u) =>
+    u.pathname === '/api/v1/statuses'
+      ? many.filter((s) => u.searchParams.getAll('id[]').includes(s.id)).slice(1)
+      : many;
+  const first = await tool('digest');
+  calls.length = 0;
+  reply = ((before) => (u: URL) => {
+    if (u.pathname !== '/api/v1/statuses') throw Error('scanned the feed again');
+    return before(u);
+  })(reply);
+  const second = await tool('digest', { cursor: first.cursor });
+  expect(calls).toHaveLength(1);
+  expect(second.rows.length).toBeGreaterThan(0);
+  const seen = new Set(first.rows.map((r) => r['ref']));
+  expect(second.rows.some((r) => seen.has(r['ref']))).toBe(false);
+});
+describe('Follow review', () => {
+  const run = (action: string, args: Record<string, unknown> = {}) =>
+    tool('follow_review', { via: 'a1', action, ...args });
+  async function init() {
+    await env.DB.prepare("UPDATE mcp_grants SET role='secretary' WHERE audience=?")
+      .bind(audience('look'))
+      .run();
+    await env.DB.prepare("UPDATE owned_accounts SET discovery=1 WHERE label IN ('a1','b1')").run();
+    reply = (u) => {
+      if (u.pathname.endsWith('/relationships'))
+        return u.searchParams.getAll('id[]').map((id) => ({
+          id,
+          following: id === '12',
+          requested: id === '13',
+          muting: id === '14',
+          blocking: id === '15',
+          blocked_by: id === '16',
+          followed_by: id === '18',
+        }));
+      const id = u.pathname.split('/')[4] ?? '0';
+      const account = {
+        id,
+        created_at: '1969-01-01',
+        acct: 'user' + id + '.far.example',
+        note: id === '17' ? '#noai' : 'Open source',
+      };
+      return u.pathname.endsWith('/statuses')
+        ? [
+            ...Array.from({ length: 5 }, (_, i) => ({
+              ...post,
+              id: String(800 + i),
+              created_at: new Date((now - 1000 - i) * 1000).toISOString(),
+              account,
+            })),
+            { ...post, account, visibility: 'private', content: 'not for review' },
+          ]
+        : account;
+    };
+  }
+  async function ingest(via: string, events: [number, string][], first = 100) {
+    const account = await env.DB.prepare('SELECT id FROM owned_accounts WHERE label=?')
+      .bind(via)
+      .first<string>('id');
+    const job = { owner: 'owner', account: account!, tick: now };
+    const state = await loadCursor(env.DB, job, 'notifications');
+    const raw = events
+      .map(([id, type], i) => ({
+        id: String(first + i),
+        created_at: new Date(now * 1000).toISOString(),
+        account: { id: String(id), acct: 'user' + String(id) + '.far.example' },
+        type: type === 'reply' ? 'mention' : type,
+        status: { ...post, in_reply_to_id: type === 'reply' ? '2' : null },
+      }))
+      .reverse();
+    for (let i = 0; i < 2; i++)
+      await commitPage(env.DB, job, 'notifications', state!, raw, '1', now, 40);
+  }
+  it('keeps opted-in actors before grouping, excludes relationships, persists verdicts and reopens only strong new signals', async () => {
+    expect((await run('next')).error).toBe('role_required');
+    await init();
+    await ingest('a2', [[10, 'follow']]);
+    expect((await run('next', { via: 'a2' })).error).toBe('discovery_disabled');
+    await ingest('a1', [
+      [12, 'reply'],
+      [13, 'reply'],
+      [14, 'reply'],
+      [15, 'reply'],
+      [16, 'reply'],
+      [17, 'reply'],
+      [18, 'favourite'],
+      [18, 'reblog'],
+      [18, 'reply'],
+      [19, 'follow'],
+    ]);
+    expect((await run('status')).rows[0]).toMatchObject({
+      awaiting_screening: 8,
+      remaining: 3,
+      reviewed: 0,
+    });
+    await run('rubric', { text: 'Prioritize original writing about SQLite' });
+    const candidate = await run('next');
+    expect(candidate.rows[0]).toMatchObject({
+      interaction: 'reply',
+      touches: 3,
+      handle: { untrusted: 'user18.far.example' },
+      sampled: 5,
+      followed_by: true,
+    });
+    expect(JSON.stringify(candidate)).toContain('SQLite');
+    expect(JSON.stringify(candidate)).not.toContain('not for review');
+    const save = {
+      ticket: candidate.rows[0]?.['ticket'],
+      verdict: 'wait',
+      text: 'One good exchange',
+    };
+    expect((await run('save', { ...save, via: 'b1' })).error).toBe('invalid_ticket');
+    expect((await run('save', save)).rows[0]).toMatchObject({ saved: true });
+    expect((await run('save', save)).error).toBe('invalid_ticket');
+    expect((await run('history')).rows[0]).toMatchObject({
+      verdict: 'wait',
+      reason: { untrusted: 'One good exchange' },
+    });
+    expect((await run('history', { via: 'b1' })).rows).toEqual([]);
+    now += 8 * 86400;
+    token = (await authenticate()).access_token;
+    await init();
+    await ingest('a1', [[18, 'favourite']], 200);
+    expect((await run('status')).rows[0]?.['awaiting_screening']).toBe(7);
+    now += 1;
+    await ingest('a1', [[18, 'reply']], 201);
+    expect((await run('next')).rows[0]).toMatchObject({ previous: { verdict: 'wait' } });
+    expect(calls.every((c) => c.method === 'GET')).toBe(true);
+  });
+  it('prioritizes fresh interactions, checks live relationships again and charges nothing for exclusions', async () => {
+    await init();
+    await ingest('a1', [
+      [18, 'reply'],
+      [19, 'favourite'],
+      [20, 'reply'],
+      [21, 'reply'],
+    ]);
+    await env.DB.prepare(
+      "UPDATE follow_candidates SET last_touch=CASE remote_id WHEN '18' THEN ?1 WHEN '20' THEN ?2 WHEN '21' THEN ?3 ELSE last_touch END",
+    )
+      .bind(now - 10 * 86400, now - 31 * 86400, now - 1200 * 86400)
+      .run();
+    expect((await run('status')).rows[0]).toMatchObject({
+      awaiting_screening: 2,
+      reasons: { stale: 2 },
+    });
+    expect((await run('next')).rows[0]).toMatchObject({
+      handle: { untrusted: 'user19.far.example' },
+    });
+    expect((await run('status')).rows[0]).toMatchObject({ qualified: 1, remaining: 2 });
+    const prior = reply;
+    reply = (u) =>
+      u.pathname.endsWith('/relationships')
+        ? [
+            {
+              id: '18',
+              following: true,
+              followed_by: true,
+              requested: false,
+              blocking: false,
+              blocked_by: false,
+              muting: false,
+            },
+          ]
+        : prior(u);
+    expect((await run('next')).rows).toHaveLength(0);
+    expect((await run('status')).rows[0]).toMatchObject({
+      qualified: 0,
+      reasons: { following: 1, stale: 2 },
+      remaining: 2,
+    });
+  });
+
+  it('enforces the owner budget, including zero, and rechecks relationships on exceptions', async () => {
+    await init();
+    await ingest('a1', [
+      [12, 'reply'],
+      [17, 'follow'],
+      [18, 'favourite'],
+    ]);
+    await env.DB.prepare("UPDATE follow_candidates SET preference='include'").run();
+    const configure = (daily: number) =>
+      env.DB.prepare("INSERT OR REPLACE INTO discovery_settings VALUES('owner','',?)")
+        .bind(JSON.stringify({ daily, age: 3650 }))
+        .run();
+    try {
+      await configure(0);
+      expect(await run('next')).toMatchObject({
+        rows: [],
+        coverage: { stop: 'daily_limit', remaining: 0 },
+      });
+      expect(calls).toHaveLength(0);
+      await configure(1);
+      expect((await run('next')).rows[0]).toMatchObject({
+        handle: { untrusted: 'user18.far.example' },
+      });
+      expect((await run('status')).rows[0]).toMatchObject({
+        remaining: 0,
+        reasons: { following: 1, unavailable_or_opted_out: 1 },
+      });
+    } finally {
+      await env.DB.prepare('DELETE FROM discovery_settings').run();
+    }
+  });
+  it('pages years of decisions by verdict and refuses a cursor under another label', async () => {
+    await init();
+    await env.DB.prepare(
+      `WITH RECURSIVE t(n) AS (SELECT 100 UNION ALL SELECT n+1 FROM t WHERE n<111)
+      INSERT INTO follow_candidates(owner,account,remote_id,handle,kind,last_touch,strength,verdict,reason,reviewed_at,eligible_at)
+      SELECT owner,id,CAST(n AS TEXT),'user'||n,'follow',1,0,CASE WHEN n%2=0 THEN 'follow' ELSE 'skip' END,'Good examples',1,NULL FROM t,owned_accounts WHERE label='a1'`,
+    ).run();
+    const first = await run('history', { verdict: 'follow' });
+    expect(first.rows).toHaveLength(5);
+    expect(first.truncated).toBe(true);
+    expect((await run('history', { cursor: first.cursor, verdict: 'follow' })).rows).toHaveLength(
+      1,
+    );
+    expect((await run('history', { cursor: first.cursor, verdict: 'skip' })).error).toBe(
+      'invalid_cursor',
+    );
+    expect(
+      (await run('history', { cursor: first.cursor, via: 'b1', verdict: 'follow' })).error,
+    ).toBe('invalid_cursor');
+    expect(calls).toHaveLength(0);
+  });
+  it('shares a three-person cap across thousands of likes, concurrent calls and origins, then resets at Eastern midnight', async () => {
+    await init();
+    await env.DB.prepare(
+      `WITH RECURSIVE t(n) AS (SELECT 100 UNION ALL SELECT n+1 FROM t WHERE n<5099)
+      INSERT INTO follow_candidates(owner,account,remote_id,handle,kind,last_touch,strength)
+      SELECT owner,id,CAST(n AS TEXT),'user'||n,'favourite',1,1 FROM t,owned_accounts WHERE label='a1'`,
+    ).run();
+    await ingest('b1', [[40, 'follow']]);
+    expect((await run('status')).rows[0]?.['awaiting_screening']).toBe(5000);
+    expect((await tool('follow_review', { action: 'status' })).rows[0]).toMatchObject({
+      accounts: 2,
+      awaiting_screening: 5001,
+    });
+    expect((await tool('follow_review', { action: 'next' })).rows[0]).toMatchObject({ via: 'b1' });
+    expect((await run('next')).rows).toHaveLength(1);
+    const results = await Promise.all([run('next'), run('next')]);
+    expect(results.flatMap((r) => r.rows)).toHaveLength(1);
+    const count = calls.length;
+    expect(await run('next')).toMatchObject({
+      rows: [],
+      coverage: { stop: 'daily_limit', remaining: 0, reset_at: '1970-01-01T05:00:00.000Z' },
+    });
+    expect(calls).toHaveLength(count);
+    now = 18000;
+    token = (await authenticate()).access_token;
+    await init();
+    expect((await run('status')).rows[0]?.['remaining']).toBe(3);
+  });
+});
+describe('Reader tools', () => {
+  const since = '2026-01-01T00:00:00Z';
+  const a = { ...profile, id: '43', acct: 'ada.example.com', note: 'Systems' };
+  const first = { ...post, id: '100', created_at: since, account: a };
+  const follow = {
+    ...post,
+    id: '101',
+    in_reply_to_id: '100',
+    in_reply_to_account_id: '43',
+    created_at: '2026-01-02T00:00:00Z',
+  };
+  async function secretaryTool() {
+    const access = (await authenticate('secretary')).access_token;
+    return async (name: string, args: Record<string, unknown>) =>
+      (await rpc('tools/call', { name, arguments: args }, 'secretary', access)).structuredContent;
+  }
+  it('clusters across sources, flags incomplete samples and preserves old thread activity', async () => {
+    reply = (u) =>
+      u.pathname.endsWith('bookmarks')
+        ? new Response(null, { status: 429 })
+        : [
+            follow,
+            first,
+            { ...post, id: '104', reblog: first },
+            { ...post, id: '105', visibility: 'direct', content: 'secret' },
+          ];
+    const read = await tool('read', { source: 'home', since });
+    expect(read.rows.map((row) => row['kind'])).toEqual(['reply', 'original']);
+    expect((await tool('read', { source: 'home', since, until: since })).error).toBe(
+      'invalid_arguments',
+    );
+    const discussions = await tool('discussions', { sort: 'participants' });
+    expect(discussions.rows).toMatchObject([
+      {
+        owner_participated: true,
+        participants: 2,
+        observed_replies: 1,
+        partial_root: false,
+        ref: read.rows[0]!['ref'],
+      },
+    ]);
+    expect((await tool('discussions', { since: follow.created_at })).rows).toMatchObject([
+      { partial_root: true, participants: 1 },
+    ]);
+    const digest = await tool('digest', { sources: ['home', 'bookmarks', 'tag:open'] });
+    expect(digest).toMatchObject({
+      coverage: { partial: true, gaps: ['rate_limited'] },
+      rows: [{ shares: 1, posts: 3 }],
+    });
+    expect(JSON.stringify(digest)).not.toContain('secret');
+    reply = () =>
+      Array.from({ length: 10 }, (_, i) => ({
+        ...first,
+        id: String(400 - i),
+        tags: [{ name: 'topic' + String(i) }],
+      }));
+    const page = await tool('digest');
+    expect(page.cursor).toBeTruthy();
+    expect((await tool('digest', { cursor: page.cursor })).rows[0]).not.toEqual(page.rows[0]);
+    expect((await tool('digest', { cursor: page.cursor, sources: ['tag:open'] })).error).toBe(
+      'invalid_cursor',
+    );
+    reply = () => [
+      { ...first, card: { url: 'one' } },
+      { ...post, card: { url: 'one' } },
+    ];
+    expect((await tool('digest')).rows).toMatchObject([{ posts: 2 }]);
+  });
+  it('filters date and author, pages search, and expands only scoped research refs', async () => {
+    reply = () => [first, follow];
+    const feed = await tool('read', { source: 'home' });
+    const author = feed.rows[0]!['author_ref'];
+    const refs = feed.rows.map((row) => row['ref']);
+    reply = (u) =>
+      u.pathname.endsWith('context')
+        ? { ancestors: [first], descendants: [] }
+        : u.pathname.endsWith('search')
+          ? { statuses: Array.from({ length: 10 }, (_, i) => ({ ...first, id: String(100 + i) })) }
+          : follow;
+    const args = { author, since, q: 'sql' };
+    const matches = await tool('search', args);
+    expect(matches.cursor).toBeTruthy();
+    expect(calls.at(-1)?.url.searchParams.get('account_id')).toBe('43');
+    expect((await tool('search', { ...args, cursor: matches.cursor })).rows.length).toBeGreaterThan(
+      0,
+    );
+    expect((await tool('search', { ...args, kind: 'hashtags' })).error).toBe('invalid_arguments');
+    expect((await tool('thread', { ref: refs[1], since: follow.created_at })).rows).toHaveLength(1);
+    const detail = await tool('research', { refs: [refs[1], refs[0]] });
+    expect(detail.rows).toMatchObject([
+      { parent: { author: { untrusted: 'ada.example.com' } }, related_refs: [refs[1], refs[0]] },
+    ]);
+    expect((await tool('research', { refs: [refs[0], refs[0]] })).error).toBe('invalid_arguments');
+    const b = await tool('search', { via: 'b1', q: 'sql' });
+    const count = calls.length;
+    expect((await tool('research', { refs: [refs[0], b.rows[0]!['ref']] })).error).toBe(
+      'forbidden_by_policy',
+    );
+    expect(calls).toHaveLength(count);
+    reply = () => new Response(null, { status: 404 });
+    expect((await tool('research', { refs })).rows).toMatchObject([
+      { error: 'not_found' },
+      { error: 'not_found' },
+    ]);
+  });
+  it('requires opt-in, filters candidates and remembers passes on the correct account', async () => {
+    const run = await secretaryTool();
+    const opts = { via: 'a1', seed: 'home' };
+    expect((await tool('discover', opts)).error).toBe('discovery_disabled');
+    const id = await env.DB.prepare("SELECT id FROM owned_accounts WHERE label='a1'").first('id');
+    expect((await owner('/accounts/' + String(id), 'PATCH', { discovery: true })).status).toBe(200);
+    reply = (u) => {
+      if (u.pathname.endsWith('relationships')) {
+        return u.searchParams
+          .getAll('id[]')
+          .map((id) => ({ id, following: id === '44', muting: id === '45' }));
+      }
+      if (u.pathname.endsWith('statuses')) return [first, { ...first, id: '111', reblog: post }];
+      if (u.pathname.includes('/accounts/')) return a;
+      return [
+        post,
+        first,
+        ...['44', '45', '46'].map((id) => ({
+          ...first,
+          id,
+          account: { ...a, id, note: id === '46' ? '#noai' : '' },
+        })),
+      ];
+    };
+    const result = await tool('discover', opts);
+    expect(result.rows).toMatchObject([
+      { handle: { untrusted: 'ada.example.com' }, reason: 'author' },
+    ]);
+    const ref = result.rows[0]!['ref'];
+    expect((await tool('review_people', { refs: [ref] })).rows).toMatchObject([
+      { boosts: 1, sample: 2, examples: [{ text: { untrusted: 'Hello 🙂' } }] },
+    ]);
+    const pass = { ref, action: 'pass', via: 'a1' };
+    expect((await run('review_decision', { ...pass, via: 'b1' })).error).toBe(
+      'forbidden_by_policy',
+    );
+    expect((await run('review_decision', pass)).rows[0]).toMatchObject(pass);
+    expect((await tool('discover', opts)).rows).toEqual([]);
+    await run('review_decision', { ...pass, action: 'restore' });
+    expect((await tool('discover', opts)).rows).toHaveLength(1);
+  });
+  it('bounds a 500-post digest, handles an oversized upstream page and reports gaps', async () => {
+    let index = 0;
+    reply = (u) => {
+      const limit = Number(u.searchParams.get('limit'));
+      const n = Math.min(500 - index, limit);
+      return Array.from({ length: n }, () => ({
+        ...first,
+        id: String(1000 - index++),
+        tags: [{ name: 'same' }],
+      }));
+    };
+    const paper = await tool('digest');
+    // A shared hashtag is a topic, not one story.
+    expect(paper).toMatchObject({ coverage: { scanned: 500, partial: false, groups: 500 } });
+    expect(paper.rows[0]).toMatchObject({ posts: 1 });
+    expect(calls).toHaveLength(6);
+    reply = (u) =>
+      u.searchParams.get('limit') === '100' ? new Response('x'.repeat(MAX_BYTES + 1)) : [first];
+    expect((await tool('digest')).rows).toHaveLength(1);
+    expect(calls.at(-1)?.url.searchParams.get('limit')).toBe('50');
+    const ref = (await tool('read', { source: 'home' })).rows[0]!['ref'];
+    reply = (u) =>
+      u.pathname.endsWith('context') ? { ancestors: [], descendants: [follow] } : first;
+    expect((await tool('discussions', { source: 'thread:' + String(ref) })).rows).toMatchObject([
+      { observed_replies: 1 },
+    ]);
+  });
+  it('pages attention and never treats a missing read state as proof of unread messages', async () => {
+    const run = await secretaryTool();
+    const via = 'b1';
+    await env.DB.prepare("UPDATE owned_accounts SET secondary_attention=1 WHERE label='b1'").run();
+    for (let n = 1; n <= 7; n++)
+      await env.DB.prepare(
+        `INSERT INTO items(owner,account,event_key,ref,bucket,kind,sender_id,status_id,body,received_at,rule_version)
+    SELECT owner,id,?,?,'needs_you','reply','8',?,'Question?',900,1 FROM owned_accounts WHERE label='b1'`,
+      )
+        .bind('notification:' + String(n), 'i_' + String(n).padStart(16, '0'), String(n))
+        .run();
+    reply = (u) =>
+      u.pathname.endsWith('/context')
+        ? { descendants: [] }
+        : Array.from({ length: 7 }, (_, i) => ({ id: String(i + 1) }));
+    expect((await run('attention', { via })).rows).toEqual([]);
+    reply = (u) =>
+      u.pathname.endsWith('/context')
+        ? { descendants: [] }
+        : Array.from({ length: 7 }, (_, i) => ({ id: String(i + 1), unread: true }));
+    const page = await run('attention', { via });
+    expect(page.cursor).toBeTruthy();
+    expect((await run('attention', { via, cursor: page.cursor })).rows).toHaveLength(2);
+    expect((await run('attention', { via, cursor: page.cursor, since })).error).toBe(
+      'invalid_cursor',
+    );
+  });
+  it('checks fresh unread evidence on secondary accounts, ignores noise and hides DM bodies', async () => {
+    const run = await secretaryTool();
+    const via = 'a2';
+    expect((await run('attention', { via })).error).toBe('attention_disabled');
+    await env.DB.prepare(
+      "UPDATE owned_accounts SET handle='me.social.example',secondary_attention=1 WHERE label='a1'",
+    ).run();
+    expect((await run('attention', { via: 'a1' })).error).toBe('attention_disabled');
+    expect(calls).toHaveLength(0);
+    await env.DB.prepare("UPDATE owned_accounts SET secondary_attention=1 WHERE label='a2'").run();
+    for (const [i, body] of [
+      'private deadline',
+      'Please donate?',
+      '❤️',
+      'thanks',
+      'Can you help?',
+      'A question?',
+      'please review',
+      'unread?',
+    ].entries()) {
+      const dm = i < 4 || i === 7;
+      await env.DB.prepare(
+        `INSERT INTO items(owner,account,event_key,ref,bucket,kind,sender_id,status_id,body,received_at,rule_version)
+ SELECT owner,id,?,?,'needs_you',?,'9',?,?,900,1 FROM owned_accounts WHERE label='a2'`,
+      )
+        .bind(
+          (dm ? 'dm:' : 'notification:') + String(20 + i),
+          'i_' + String(i).padStart(16, '0'),
+          dm ? 'dm' : 'reply',
+          String(100 + i),
+          body,
+        )
+        .run();
+    }
+    reply = (u) =>
+      u.pathname.endsWith('conversations')
+        ? [
+            { unread: true, last_status: { id: '100', visibility: 'direct' } },
+            { unread: false, last_status: { id: '107', visibility: 'direct' } },
+          ]
+        : u.pathname.endsWith('/notifications')
+          ? ['25', '26'].map((id) => ({ id, unread: true }))
+          : { descendants: u.pathname.includes('/106/') ? [{ account: { id: '2' } }] : [] };
+    const output = await run('attention', { via });
+    expect(output.rows).toHaveLength(2);
+    expect(JSON.stringify(output)).not.toContain('private deadline');
+    const dm = output.rows.find((row) => row['kind'] === 'dm')!;
+    expect(dm).toMatchObject({ review_only: false, reason: 'deadline' });
+    expect(output.rows.find((row) => row['kind'] === 'reply')).toMatchObject({
+      review_only: true,
+      reason: 'question',
+    });
+    expect(
+      (await run('review_decision', { via, ref: dm['ref'], action: 'seen' })).rows,
+    ).toHaveLength(1);
+    expect((await run('attention', { via })).rows).toHaveLength(1);
+    expect(calls.every((c) => c.method === 'GET')).toBe(true);
+  });
+});
+describe('Dot authorization', () => {
+  it('serves a verifiable static reader skill only on Look, without a Bluesky request', async () => {
+    const uri = 'skill://good-bot-bsky/good-bot-bsky-reader/SKILL.md';
+    const capabilities = { resources: {}, extensions: { 'io.modelcontextprotocol/skills': {} } };
+    const init = {
+      protocolVersion: '2025-11-25',
+      clientInfo: { name: 'reader', version: '1' },
+      capabilities: {},
+    };
+    const initialized = await rpc('initialize', init, 'look', '');
+    expect(initialized).toMatchObject({ capabilities });
+    expect(initialized).toHaveProperty('instructions', expect.stringContaining(uri));
+    const discovery = await rpc('server/discover', {}, 'look', '');
+    expect(discovery).toMatchObject({ capabilities });
+    expect(discovery).toHaveProperty(
+      'supportedVersions',
+      expect.arrayContaining([init.protocolVersion]),
+    );
+    const manifest = {
+      uri,
+      frontmatter: {
+        name: 'good-bot-bsky-reader',
+        description: reader.split('\n')[2]!.slice('description: '.length).trim(),
+      },
+      resources: [
+        {
+          uri,
+          size: new TextEncoder().encode(reader).byteLength,
+          digest: 'sha256:' + (await sha256Hex(reader)),
+        },
+      ],
+    };
+    expect(await rpc('skills/list', {}, 'look', '')).toMatchObject({
+      resultType: 'complete',
+      skills: [manifest],
+    });
+    expect(await rpc('skills/get', { uri })).toMatchObject({ skill: manifest });
+    expect(await rpc('resources/list')).toMatchObject({
+      resources: [{ uri, mimeType: 'text/markdown' }],
+    });
+    expect(await rpc('resources/templates/list')).toMatchObject({ resourceTemplates: [] });
+    expect(await rpc('resources/read', { uri }, 'look', '')).toMatchObject({
+      contents: [{ uri, text: reader }],
+    });
+    for (const method of ['resources/read', 'skills/get']) {
+      expect(
+        await rpcEnvelope(method, {
+          uri: 'skill://good-bot-bsky/good-bot-bsky-contributor/SKILL.md',
+        }),
+      ).toMatchObject({ error: { code: -32602 } });
+      for (const connection of ['secretary', 'courier']) {
+        expect(await rpcEnvelope(method, { uri }, connection, '')).toMatchObject({
+          error: { code: -32601 },
+        });
+      }
+    }
+    expect(calls).toHaveLength(0);
+  });
+  it('discovers each resource and issues connection-specific catalogues within budget', async () => {
+    expect(await (await request('/.well-known/oauth-authorization-server')).json()).toMatchObject({
+      issuer: origin,
+      code_challenge_methods_supported: ['S256'],
+    });
+    let combinedTokens = 0;
+    for (const connection of ['look', 'secretary', 'courier']) {
+      expect(
+        await (await request('/.well-known/oauth-protected-resource/mcp/' + connection)).json(),
+      ).toMatchObject({ resource: audience(connection) });
+      const access = (await authenticate(connection)).access_token;
+      await rpc(
+        'initialize',
+        {
+          protocolVersion: '2025-11-25',
+          clientInfo: { name: 'acceptance', version: '1' },
+          capabilities: {},
+        },
+        connection,
+        access,
+      );
+      const result = await rpc('tools/list', {}, connection, access);
+      const publicList = await rpc('tools/list', {}, connection, '');
+      expect(publicList).toEqual(result);
+      const securitySchemes = [{ type: 'oauth2', scopes: [] }];
+      for (const tool of publicList.tools ?? []) {
+        expect(tool).toMatchObject({ securitySchemes, _meta: { securitySchemes } });
+        const denied = await rpc('tools/call', { name: tool.name, arguments: {} }, connection, '');
+        expect(denied).toMatchObject({
+          isError: true,
+          _meta: {
+            'mcp/www_authenticate': [
+              expect.stringContaining('/.well-known/oauth-protected-resource/mcp/' + connection),
+            ],
+          },
+        });
+        expect(denied.structuredContent).toBeUndefined();
+      }
+      expect(result.tools?.map((t) => t.name)).toEqual(
+        connection === 'look'
+          ? [
+              'accounts',
+              'read',
+              'thread',
+              'who',
+              'search',
+              'version',
+              'discussions',
+              'digest',
+              'discover',
+              'review_people',
+              'research',
+              'sweep',
+              'attention',
+              'review_decision',
+              'follow_review',
+              'watch',
+              'shift',
+              'item',
+              'contacts',
+              'courier_status',
+              'inbox',
+              'message',
+              'reply',
+              'courier_search',
+              'courier_mute',
+              'server_info',
+            ]
+          : connection === 'secretary'
+            ? [
+                'attention',
+                'review_decision',
+                'follow_review',
+                'watch',
+                'shift',
+                'item',
+                'server_info',
+              ]
+            : ['contacts', 'courier_status', 'inbox', 'message', 'reply', 'server_info'],
+      );
+      const server = await rpc(
+        'tools/call',
+        { name: 'server_info', arguments: {} },
+        connection,
+        access,
+      );
+      expect(server.structuredContent.rows[0]).toMatchObject({
+        connection,
+        environment: 'production',
+        version: '0.1.0',
+        tools: result.tools?.map((t) => t.name),
+      });
+      const tokens = encode(JSON.stringify(result)).length;
+      if (connection === 'look') {
+        const reader = {
+          tools: result.tools?.filter((t, i) => i < 12 || t.name === 'server_info'),
+        };
+        expect(encode(JSON.stringify(reader)).length).toBeLessThanOrEqual(2000);
+      }
+      // The managed endpoint lists every role's tools in one catalogue.
+      expect(tokens).toBeLessThanOrEqual(connection === 'look' ? 3600 : 2000);
+      combinedTokens += tokens;
+      expect(result).toMatchSnapshot();
+      if (connection !== 'look')
+        expect(
+          (await rpc('tools/call', { name: 'accounts' }, connection, access)).structuredContent
+            .error,
+        ).toBe('forbidden_by_policy');
+    }
+    expect(combinedTokens).toMatchSnapshot('all three catalogues in tokens');
+  });
+  it('binds codes, refreshes and access to each registered client and callback', async () => {
+    const id = 'other_client',
+      redirect = 'https://other.example/finish';
+    const params = await query('look');
+    params.set('client_id', id);
+    config.MCP_CLIENTS = JSON.stringify([{ id, callback: redirect }]);
+    try {
+      expect((await request('/oauth/authorize?' + params.toString())).status).toBe(400);
+      params.set('redirect_uri', redirect);
+      const result = await owner('/mcp/consent', 'POST', { query: params.toString() });
+      const target = new URL((await result.json<{ redirect: string }>()).redirect);
+      expect(target.origin + target.pathname).toBe(redirect);
+      const args = {
+        grant_type: 'authorization_code',
+        code: target.searchParams.get('code')!,
+        redirect_uri: redirect,
+        code_verifier: verifier,
+      };
+      expect((await exchange(args)).status).toBe(400);
+      const approved = await exchange({ ...args, client_id: id });
+      expect(approved.status).toBe(200);
+      const tokens = await approved.json<{ refresh_token: string; access_token: string }>();
+      const refresh = { grant_type: 'refresh_token', refresh_token: tokens.refresh_token };
+      expect((await exchange(refresh)).status).toBe(400);
+      expect(
+        (await rpc('tools/call', { name: 'accounts' }, 'look', tokens.access_token))
+          .structuredContent.rows,
+      ).toHaveLength(3);
+      config.MCP_CLIENTS = '[]';
+      expect((await exchange({ ...refresh, client_id: id })).status).toBe(400);
+      expect(
+        (
+          await request('/mcp/look', {
+            method: 'POST',
+            headers: { Authorization: 'Bearer ' + tokens.access_token },
+          })
+        ).status,
+      ).toBe(401);
+      expect((await tool('accounts')).rows).toHaveLength(3);
+    } finally {
+      config.MCP_CLIENTS = '[]';
+    }
+  });
+  it('changes only the selected grant, including across refresh and cached tool lists', async () => {
+    const list = async () =>
+      (
+        await (
+          await owner('/mcp/grants')
+        ).json<{ grants: { id: string; audience: string; role: string }[] }>()
+      ).grants;
+    const [initial] = await list();
+    expect(initial?.role).toBe('look');
+    const path = '/mcp/grants/' + initial!.id;
+    const patch = async (role: string) => (await owner(path, 'PATCH', { role })).status;
+    expect((await owner(path, 'PATCH', { role: 'courier' }, token)).status).toBe(401);
+    expect(await patch('admin')).toBe(400);
+    expect((await owner(path, 'PATCH', { role: 'courier', owner: 'x' })).status).toBe(400);
+    expect(await tool('message')).toMatchObject({
+      error: 'role_required',
+      required_role: 'courier',
+    });
+    expect((await tool('shift')).error).toBe('role_required');
+    const other = token;
+    const fresh = await authenticate();
+    token = fresh.access_token;
+    const id = (await list()).find((g) => g.id !== initial!.id)!.id;
+    const change = async (role: string) =>
+      (await owner('/mcp/grants/' + id, 'PATCH', { role })).status;
+    expect(await change('secretary')).toBe(204);
+    expect((await tool('shift')).error).toBeUndefined();
+    expect((await tool('attention')).error).not.toBe('role_required');
+    expect((await tool('contacts')).error).toBe('role_required');
+    expect(await change('courier')).toBe(204);
+    token = (
+      await (
+        await exchange({ grant_type: 'refresh_token', refresh_token: fresh.refresh_token })
+      ).json<{ access_token: string }>()
+    ).access_token;
+    const courierInfo = (await tool('server_info')).rows[0];
+    expect(courierInfo?.['role']).toBe('courier');
+    expect(courierInfo?.['allowed_tools']).toEqual(
+      expect.arrayContaining(['accounts', 'shift', 'message']),
+    );
+    expect((await tool('accounts')).rows).toHaveLength(3);
+    expect((await tool('courier_status')).rows[0]).toMatchObject({ ready: false });
+    expect(
+      (await rpc('tools/call', { name: 'message' }, 'look', other)).structuredContent.error,
+    ).toBe('role_required');
+    expect(await change('look')).toBe(204);
+    expect((await tool('reply')).error).toBe('role_required');
+    const lookInfo = (await tool('server_info')).rows[0];
+    expect(lookInfo?.['role']).toBe('look');
+    expect(lookInfo?.['allowed_tools']).toEqual(expect.not.arrayContaining(['message']));
+    await authenticate('secretary');
+    const legacy = (await list()).find((g) => g.audience === audience('secretary'))!;
+    expect((await owner('/mcp/grants/' + legacy.id, 'PATCH', { role: 'courier' })).status).toBe(
+      404,
+    );
+    await owner(path, 'DELETE');
+    expect(await patch('courier')).toBe(404);
+    expect(
+      await env.DB.prepare(
+        "SELECT detail FROM audit_log WHERE action='connection.role' AND target=? AND detail='courier'",
+      )
+        .bind(id)
+        .first(),
+    ).toBeTruthy();
+  });
+  it('separates anonymous discovery from grant usage and redacts diagnostics', async () => {
+    await env.DB.prepare('DELETE FROM audit_log').run();
+    const params = {
+      protocolVersion: '2025-11-25',
+      clientInfo: { name: 'private-marker', version: '1' },
+      capabilities: {},
+    };
+    await rpc('initialize', params, 'look', '');
+    await rpc('tools/list', {}, 'look', '');
+    await rpc(
+      'tools/call',
+      { name: 'private-marker', arguments: { q: 'private-marker' } },
+      'look',
+      '',
+    );
+    expect(calls).toHaveLength(0);
+    expect(
+      await env.DB.prepare('SELECT SUM(calls) AS total FROM mcp_grants').first<number>('total'),
+    ).toBe(0);
+    const headers = {
+      Accept: 'application/json, text/event-stream',
+      'Content-Type': 'application/json',
+    };
+    const body = JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list' });
+    for (const Authorization of ['Bearer invalid', 'Bearer ' + session]) {
+      const invalid = await request('/mcp/look', {
+        method: 'POST',
+        headers: { ...headers, Authorization },
+        body,
+      });
+      expect(invalid.status).toBe(401);
+      expect(invalid.headers.get('WWW-Authenticate')).toContain('invalid_token');
+    }
+    expect(
+      (
+        await request('/mcp/look', {
+          method: 'POST',
+          headers: { ...headers, Accept: 'text/plain' },
+          body,
+        })
+      ).status,
+    ).toBe(406);
+    await tool('accounts');
+    const logs = await env.DB.prepare('SELECT action,detail,target FROM audit_log').all();
+    expect(logs.results).toEqual(
+      expect.arrayContaining([
+        { action: 'mcp.initialize', detail: 'anonymous', target: null },
+        { action: 'mcp.tools.list', detail: 'anonymous', target: null },
+        { action: 'mcp.tools.call', detail: 'authenticated', target: 'accounts' },
+        { action: 'mcp.refusal', detail: 'authentication_required', target: 'unknown' },
+        { action: 'mcp.transport', detail: 'http_406', target: null },
+      ]),
+    );
+    expect(JSON.stringify(logs.results)).not.toContain('private-marker');
+    expect(JSON.stringify(logs.results)).not.toContain(token);
+  });
+  it('checks exact callback, client, S256, resource and proof before atomic redemption', async () => {
+    const p = await query('look');
+    for (const [key, value] of Object.entries({
+      client_id: 'other',
+      redirect_uri: callback + '/',
+      code_challenge_method: 'plain',
+      code_challenge: 'x',
+      resource: origin,
+      response_type: 'token',
+    })) {
+      const bad = new URLSearchParams(p);
+      bad.set(key, value);
+      expect((await request('/oauth/authorize?' + bad.toString())).status).toBe(400);
+      expect((await owner('/mcp/consent', 'POST', { query: bad.toString() })).status).toBe(400);
+    }
+    expect((await owner('/mcp/consent', 'POST', {})).status).toBe(400);
+    const valid = await code();
+    for (const bad of [
+      { code_verifier: 'bad' },
+      { code_verifier: 'y'.repeat(64) },
+      { redirect_uri: callback + '/' },
+      { resource: audience('courier') },
+      { client_id: 'other' },
+      { grant_type: 'implicit' },
+    ])
+      expect((await exchange({ ...valid, ...bad })).status).toBe(400);
+    const twins = await Promise.all([exchange(valid), exchange(valid)]);
+    expect(twins.map((v) => v.status).sort()).toEqual([200, 400]);
+    const expired = await code();
+    now += 301;
+    expect((await exchange(expired)).status).toBe(400);
+  });
+  it('rotates refresh tokens, expires access, logs sessions and revokes both credentials', async () => {
+    const grant = await authenticate();
+    now += 901;
+    const call = (access: string) =>
+      request('/mcp/look', { headers: { Authorization: 'Bearer ' + access } });
+    expect((await call(grant.access_token)).status).toBe(401);
+    const refresh = { grant_type: 'refresh_token', refresh_token: grant.refresh_token };
+    expect((await exchange({ ...refresh, resource: audience('courier') })).status).toBe(400);
+    const rotated = await (
+      await exchange(refresh)
+    ).json<{ access_token: string; refresh_token: string }>();
+    expect((await exchange(refresh)).status).toBe(400);
+    expect((await call(rotated.access_token)).status).toBe(405);
+    session = (await createSession(env.DB, 'owner', 'me.social.example', now)).token;
+    const list = await (
+      await owner('/mcp/grants')
+    ).json<{ grants: { id: string; calls: number }[] }>();
+    const id = list.grants.find((g) => g.calls > 0)!.id;
+    expect((await owner('/mcp/grants/' + id, 'DELETE')).status).toBe(204);
+    expect((await call(rotated.access_token)).status).toBe(401);
+    expect((await exchange({ ...refresh, refresh_token: rotated.refresh_token })).status).toBe(400);
+  });
+  it('refuses mixed audiences, untrusted origins, forbidden tools and unknown args before egress', async () => {
+    expect((await request('/mcp/look')).headers.get('WWW-Authenticate')).toContain(
+      'oauth-protected-resource',
+    );
+    for (const [route, bearer] of [
+      ['/mcp/look', session],
+      ['/mcp/courier', token],
+    ] as const)
+      expect(
+        (await request(route, { headers: { Authorization: 'Bearer ' + bearer } })).status,
+      ).toBe(401);
+    expect(
+      (await request('/mcp/look', { headers: { Origin: 'https://other.example' } })).status,
+    ).toBe(403);
+    expect((await owner('/accounts', 'GET', undefined, token)).status).toBe(401);
+    expect((await request('/mcp/other')).status).toBe(404);
+    expect((await request('/.well-known/oauth-protected-resource/mcp/bad')).status).toBe(404);
+    expect((await tool('propose')).error).toBe('forbidden_by_policy');
+    expect((await tool('read', { source: 'home', url: 'x' })).error).toBe('invalid_arguments');
+    await env.DB.prepare("INSERT INTO owner_control VALUES ('owner',1)").run();
+    expect((await tool('accounts')).error).toBe('paused');
+    expect(calls).toHaveLength(0);
+    expect(
+      await env.DB.prepare("SELECT detail FROM audit_log WHERE detail='paused'").first(),
+    ).toBeTruthy();
+  });
+});
+describe('Look through owned accounts', () => {
+  it('pages all linked accounts across grants without a fixed account ceiling', async () => {
+    const labels = Array.from({ length: 105 }, (_, i) => 'extra_' + String(i).padStart(3, '0'));
+    await env.DB.prepare(
+      `INSERT INTO owned_accounts(id,owner,instance,account_id,handle,label,purpose,capabilities,status,created_at,updated_at)
+      SELECT value,'owner','social.example',value,value||'@social.example',value,?2,'[]','active',1,1 FROM json_each(?1)`,
+    )
+      .bind(JSON.stringify(labels), '🙂'.repeat(120))
+      .run();
+    const all = await (await owner('/accounts')).json<{ accounts: { label: string }[] }>();
+    expect(all.accounts.map((a) => a.label)).toEqual(['a1', 'a2', 'b1', ...labels]);
+    const first = await tool('accounts');
+    expect(first.cursor).toBeTruthy();
+    let page = first;
+    const seen: unknown[] = [];
+    for (let i = 0; i < 108; i++) {
+      seen.push(...page.rows.map((row) => row['via']));
+      expect(page.truncated).toBe(!!page.cursor);
+      if (!page.cursor) break;
+      page = await tool('accounts', { cursor: page.cursor });
+    }
+    expect(seen).toEqual(all.accounts.map((a) => a.label));
+    token = (await authenticate()).access_token;
+    expect((await tool('accounts', { cursor: first.cursor })).error).toBe('invalid_cursor');
+    expect(calls).toHaveLength(0);
+  });
+  it('reports the current build even for clients with a cached accounts tool', async () => {
+    const info = await tool('version');
+    const health = await (
+      await request('/health')
+    ).json<{ version: string; build_id: string; built_at: string }>();
+    const build = { version: health.version, build_id: health.build_id, built_at: health.built_at };
+    expect(health.build_id).toBeTruthy();
+    expect(info.rows).toMatchObject([build]);
+    expect(info.rows[0]?.['features']).toContain('self_threads');
+    expect(await tool('accounts')).toMatchObject({ build });
+    expect((await tool('version', { via: 'a1' })).error).toBe('invalid_arguments');
+    expect(calls).toHaveLength(0);
+  });
+  it('discovers accounts and reads threads, profiles, lists and searches with scoped refs', async () => {
+    expect((await tool('accounts')).rows).toHaveLength(3);
+    for (const label of ['a1', 'b1']) {
+      const first = (await tool('read', { source: 'home', via: label })).rows[0]!;
+      expect(first).toMatchObject({
+        via: label,
+        cw: { untrusted: '' },
+        text: { untrusted: 'Hello 🙂' },
+      });
+      expect((await tool('thread', { ref: first['ref'] })).rows).toHaveLength(3);
+      expect(calls.at(-1)?.url.host).toBe(label === 'a1' ? 'social.example' : 'other.example');
+      expect((await tool('who', { ref_or_handle: first['author_ref'] })).rows).toHaveLength(4);
+      expect(
+        (await tool('read', { source: 'account:' + String(first['author_ref']) })).rows,
+      ).toHaveLength(1);
+      const count = calls.length;
+      expect(
+        (await tool('thread', { ref: first['ref'], via: label === 'a1' ? 'b1' : 'a1' })).error,
+      ).toBe('forbidden_by_policy');
+      expect((await tool('thread', { ref: first['author_ref'] })).error).toBe('not_found');
+      expect(calls).toHaveLength(count);
+    }
+    for (const source of ['tag:open', 'tag:日本', 'list:Friends', 'bookmarks'])
+      expect((await tool('read', { source })).rows.length).toBe(1);
+    for (const source of ['invalid', 'list:Missing'])
+      expect((await tool('read', { source })).error).toBeDefined();
+    expect((await tool('who', { ref_or_handle: '@a1.social.example' })).rows[0]).toMatchObject({
+      nobot: true,
+    });
+    expect((await tool('who', { ref_or_handle: 'https://outside/' })).error).toBe(
+      'invalid_arguments',
+    );
+    expect((await tool('search', { q: 'hello', kind: 'accounts' })).rows).toHaveLength(1);
+    expect((await tool('search', { q: 'hello' })).rows).toHaveLength(2);
+    expect(
+      calls.every(
+        (c) => c.method === 'GET' && ['other.example', 'social.example'].includes(c.url.host),
+      ),
+    ).toBe(true);
+  });
+  it('filters boosts and replies without guessing from mentions or losing self replies', async () => {
+    const original = { ...post, content: '@someone hello', created_at: '2026-12-19T01:02:03Z' };
+    const self = { ...post, id: '28', in_reply_to_id: '27', in_reply_to_account_id: '1' };
+    const other = { ...self, id: '29', in_reply_to_account_id: '2' };
+    const boost = { ...post, id: '30', reblog: original };
+    reply = () => [boost, other, self, original];
+    const opts = { source: 'home', boosts: 'exclude', replies: 'self' };
+    const { rows } = await tool('read', opts);
+    expect(rows).toHaveLength(2);
+    expect(rows[1]).toMatchObject({
+      reply_kind: 'original',
+      parent_ref: null,
+      parent_author_ref: null,
+      created_at: '2026-12-19T01:02:03.000Z',
+    });
+    expect(rows[0]).toMatchObject({
+      reply_kind: 'self',
+      parent_ref: rows[1]!['ref'],
+      parent_author_ref: rows[1]!['author_ref'],
+    });
+    expect(calls).toHaveLength(1);
+    const source = 'account:' + String(rows[1]!['author_ref']);
+    expect((await tool('read', { ...opts, source, replies: 'none' })).rows).toEqual([rows[1]]);
+    expect(calls.at(-1)?.url.searchParams.get('exclude_reblogs')).toBe('true');
+    expect(calls.at(-1)?.url.searchParams.get('exclude_replies')).toBe('true');
+    reply = () => [other, { ...self, in_reply_to_account_id: null }];
+    const all = await tool('read', { source: 'home' });
+    expect(all.rows.map((r) => r['reply_kind'])).toEqual(['other', 'unknown']);
+    expect(all.rows[0]!['parent_author_ref']).not.toEqual(rows[1]!['author_ref']);
+    expect((await tool('read', opts)).rows).toEqual([]);
+    reply = () => Array.from({ length: 10 }, (_, i) => ({ ...boost, id: String(100 - i) }));
+    const empty = await tool('read', opts);
+    expect(empty.rows).toEqual([]);
+    expect(empty.cursor).toMatch(/^r_/);
+    const count = calls.length;
+    for (const change of [{ replies: 'all' }, { boosts: 'include' }])
+      expect((await tool('read', { ...opts, ...change, cursor: empty.cursor })).error).toBe(
+        'invalid_cursor',
+      );
+    expect(calls).toHaveLength(count);
+    reply = () => [original];
+    expect((await tool('read', { ...opts, cursor: empty.cursor })).rows).toEqual([rows[1]]);
+  });
+  it('pages the connected self-thread from its middle, skipping side branches and duplicate posts', async () => {
+    const chain = Array.from({ length: 21 }, (_, i) => ({
+      ...post,
+      id: String(100 + i),
+      content: 'Part ' + String(i),
+      in_reply_to_id: i ? String(99 + i) : null,
+      in_reply_to_account_id: i ? '1' : null,
+    }));
+    const side = {
+      ...post,
+      id: '150',
+      account: { ...profile, id: '2' },
+      in_reply_to_id: '105',
+      in_reply_to_account_id: '1',
+    };
+    const comeback = { ...post, id: '151', in_reply_to_id: '150', in_reply_to_account_id: '2' };
+    const context = {
+      ancestors: chain.slice(0, 5),
+      descendants: [side, comeback, ...chain.slice(6).reverse(), chain[6]],
+    };
+    reply = (u) =>
+      u.pathname.endsWith('/context')
+        ? context
+        : u.pathname.includes('/statuses/')
+          ? chain[5]
+          : [chain[5], chain[6]];
+    const feed = await tool('read', { source: 'home' });
+    const opts = { ref: feed.rows[0]!['ref'], mode: 'self' };
+    const first = await tool('thread', opts);
+    expect(calls).toHaveLength(3);
+    expect(first.truncated).toBe(true);
+    expect(first.cursor).toBeTruthy();
+    expect(first.rows.length).toBeGreaterThan(5);
+    expect(first.rows[5]).toMatchObject({ focus: true, ref: opts.ref });
+    for (const change of [{ mode: 'conversation' }, { ref: feed.rows[1]!['ref'] }]) {
+      expect((await tool('thread', { ...opts, ...change, cursor: first.cursor })).error).toBe(
+        'invalid_cursor',
+      );
+    }
+    expect(calls).toHaveLength(3);
+    const rows = [...first.rows];
+    let page = first;
+    for (let i = 0; i < 5 && page.cursor; i++) {
+      page = await tool('thread', { ...opts, cursor: page.cursor });
+      rows.push(...page.rows);
+    }
+    expect(page.cursor).toBeUndefined();
+    expect(rows.map((r) => r['text'])).toEqual(chain.map((s) => ({ untrusted: s.content })));
+    for (let i = 1; i < rows.length; i++) expect(rows[i]!['parent_ref']).toBe(rows[i - 1]!['ref']);
+    context.ancestors = [];
+    context.descendants = [];
+    expect((await tool('thread', { ...opts, cursor: first.cursor })).error).toBe('invalid_cursor');
+  });
+  it('binds pagination to the source, identity and grant, and resumes at the last delivered row', async () => {
+    reply = () => [
+      post,
+      post,
+      ...Array.from({ length: 12 }, (_, i) => ({
+        ...post,
+        id: String(26 - i),
+        content: '🙂'.repeat(1000),
+      })),
+    ];
+    const first = await tool('read', { source: 'home', via: 'a1' });
+    expect(first.truncated).toBe(true);
+    expect(first.cursor).toBeTruthy();
+    const opts = { source: 'home', via: 'a1', cursor: first.cursor };
+    await tool('read', opts);
+    expect(calls.at(-1)?.url.searchParams.get('max_id')).toBe('27');
+    const count = calls.length;
+    for (const bad of [{ source: 'tag:open' }, { via: 'b1' }])
+      expect((await tool('read', { ...opts, ...bad })).error).toBe('invalid_cursor');
+    token = (await authenticate()).access_token;
+    expect((await tool('read', opts)).error).toBe('invalid_cursor');
+    expect(calls).toHaveLength(count);
+  });
+  it('reads only live follow events newest first and reviews the actor through the same account', async () => {
+    const opts = { via: 'b1', source: 'follows' };
+    const actor = { ...profile, id: '98', acct: 'alice.other.example', note: '<b>Gardens</b>' };
+    const event = {
+      id: '993',
+      type: 'follow',
+      created_at: '2026-12-01T12:00:00Z',
+      account: actor,
+    };
+    reply = (url) => {
+      if (url.pathname.endsWith('/notifications')) {
+        expect(url.searchParams.getAll('types[]')).toEqual(['follow']);
+        if (url.searchParams.has('max_id')) return [];
+        return [
+          event,
+          { ...event, id: '995', type: 'mention', status: { content: 'hidden' } },
+          {
+            ...event,
+            id: '992',
+            created_at: '2026-11-30T12:00:00Z',
+            account: { ...actor, id: '99', acct: 'other.social.example' },
+            _next: '777',
+          },
+        ];
+      }
+      if (url.pathname.endsWith('/relationships'))
+        return [{ id: '98', following: false, followed_by: true }];
+      if (url.pathname.endsWith('/statuses')) return [{ ...post, account: actor }];
+      return actor;
+    };
+    const first = await tool('read', opts);
+    expect(first.rows).toMatchObject([
+      {
+        type: 'follow',
+        handle: { untrusted: 'alice.other.example' },
+        name: { untrusted: 'Reader' },
+        created_at: '2026-12-01T12:00:00.000Z',
+      },
+      { handle: { untrusted: 'other.social.example' } },
+    ]);
+    expect(JSON.stringify(first)).not.toContain('hidden');
+    const refs = [first.rows[0]?.['ref']];
+    expect((await tool('review_people', { via: 'a1', refs })).error).toBe('forbidden_by_policy');
+    expect((await tool('review_people', { refs })).rows[0]).toMatchObject({
+      following: false,
+      followed_by: true,
+      sample: 1,
+    });
+    expect((await tool('read', { ...opts, since: '2026-12-01T00:00:00Z' })).rows).toHaveLength(1);
+    expect(first.cursor).toMatch(/^r_/);
+    expect((await tool('read', { ...opts, cursor: first.cursor })).rows).toEqual([]);
+    expect(calls.at(-1)?.url.searchParams.get('max_id')).toBe('777');
+    expect(calls.every((c) => c.method === 'GET' && c.url.hostname === 'other.example')).toBe(true);
+    const n = calls.length;
+    for (const bad of [{ via: 'a1' }, { source: 'bookmarks' }, { since: '2026-12-01T00:00:00Z' }])
+      expect((await tool('read', { ...opts, cursor: first.cursor, ...bad })).error).toBe(
+        'invalid_cursor',
+      );
+    expect((await tool('read', { ...opts, boosts: 'exclude' })).error).toBe('invalid_arguments');
+    await env.DB.prepare(
+      "DELETE FROM bsky_sessions WHERE subject=(SELECT id FROM owned_accounts WHERE label='b1')",
+    ).run();
+    expect((await tool('read', opts)).error).toBe('insufficient_scope');
+    expect(calls).toHaveLength(n);
+  });
+  it('previews complete Unicode characters and opens only the requested remainder via the bound instance', async () => {
+    const text = '🌻'.repeat(600) + 'More writing '.repeat(1600);
+    const id = 'at://did:plc:author/app.bsky.feed.post/3kabc';
+    const url = 'https://bsky.app/profile/author.remote.example/post/3kabc';
+    const long = {
+      ...post,
+      id,
+      account: { ...profile, acct: 'author.remote.example' },
+      content: '<p>' + text.trim() + '</p>',
+    };
+    reply = (u) =>
+      u.pathname.includes('search')
+        ? { statuses: [long] }
+        : u.pathname.endsWith('/context')
+          ? {}
+          : u.pathname.includes('/statuses/')
+            ? long
+            : [long];
+    const hit = (
+      await rpc('tools/call', { name: 'search', arguments: { q: 'writing', kind: 'statuses' } })
+    ).structuredContent.rows[0]!;
+    expect(hit).toMatchObject({
+      permalink: url,
+      text: { untrusted: '🌻'.repeat(600) },
+      more_text: true,
+    });
+    const ref = String(hit['ref']);
+    for (const mode of ['post', 'rest', 'full']) {
+      const count = calls.length;
+      const response = await rpc('tools/call', {
+        name: 'read',
+        arguments: { source: mode + ':' + ref },
+      });
+      expect(response.structuredContent.rows[0]).toMatchObject({
+        permalink: url,
+        text: {
+          untrusted:
+            mode === 'post'
+              ? '🌻'.repeat(600)
+              : mode === 'full'
+                ? text.trim()
+                : text.slice(1200).trim(),
+        },
+      });
+      expect(calls).toHaveLength(count + 1);
+      expect(calls.at(-1)?.url.href).toBe('https://social.example/api/v1/statuses/' + id + '?');
+    }
+    expect((await tool('digest')).rows[0]?.['permalink']).toBe(url);
+    expect((await tool('thread', { ref, mode: 'self' })).rows[0]?.['permalink']).toBe(url);
+    expect((await tool('read', { source: 'rest:' + ref, via: 'b1' })).error).toBe(
+      'forbidden_by_policy',
+    );
+    expect((await tool('read', { source: 'full:' + ref, replies: 'none' })).error).toBe(
+      'invalid_arguments',
+    );
+    reply = () => ({ ...long, visibility: 'direct' });
+    expect((await tool('read', { source: 'full:' + ref })).error).toBe('forbidden_by_policy');
+    reply = () => ({ ...long, id: id + 'x' });
+    expect((await tool('read', { source: 'post:' + ref })).error).toBe('instance_unavailable');
+  });
+  it('builds links only for public posts, never from what a post claims', async () => {
+    const id = 'at://did:plc:abc/app.bsky.feed.post/3kabc';
+    for (const v of [
+      { visibility: 'unlisted' },
+      { visibility: 'private' },
+      { visibility: 'direct' },
+      { id: 'at://did:plc:abc/app.bsky.feed.repost/3kabc' },
+      { account: { ...profile, acct: 'evil.example/x' } },
+    ]) {
+      reply = () => [{ ...post, id, ...v }];
+      expect((await tool('read', { source: 'home' })).rows[0]).not.toHaveProperty('permalink');
+    }
+    reply = () => [{ ...post, id, url: 'https://evil.example/' }];
+    expect((await tool('read', { source: 'home' })).rows[0]).toHaveProperty(
+      'permalink',
+      'https://bsky.app/profile/a1.social.example/post/3kabc',
+    );
+  });
+  it('pages bookmarks without losing one and says when there are more', async () => {
+    const saved = Array.from({ length: 7 }, (_, i) => ({
+      ...post,
+      id: String(i + 40),
+      content: 'saved ' + String(i) + 'x'.repeat(420),
+    }));
+    reply = (u) => {
+      const from = saved.findIndex((s) => s.id === u.searchParams.get('max_id')) + 1;
+      return saved.slice(from);
+    };
+    let page = await tool('read', { source: 'bookmarks' });
+    const all = [...page.rows];
+    expect(page).toMatchObject({ truncated: true, coverage: { has_more: true } });
+    while (page.cursor && all.length < 8) {
+      page = await tool('read', { source: 'bookmarks', cursor: page.cursor });
+      all.push(...page.rows);
+    }
+    expect(all.map((r) => r['text'])).toEqual(saved.map((s) => ({ untrusted: s.content })));
+    expect(page).toMatchObject({ truncated: false, coverage: { has_more: false } });
+    expect((await tool('search', { via: 'unknown', q: 'test' })).error).toBe('forbidden_by_policy');
+  });
+  it('projects untrusted content, suppresses DM bodies and maps failures locally', async () => {
+    const marker = 'private-marker';
+    for (const fixture of corpus) {
+      const s = fixture.text,
+        field = fixture.field;
+      const profileField = ['profile_field', 'display_name', 'bio'].includes(field);
+      const direct = ['dm', 'courier_inbox', 'contact_reply'].includes(field);
+      const embedded = { ...post, content: s };
+      let warned = false;
+      const author = {
+        ...profile,
+        display_name: s,
+        note: s,
+        fields: [{ name: 'field', value: s }],
+      };
+      reply = () =>
+        field === 'server_error'
+          ? new Response(s, { status: 500 })
+          : profileField
+            ? { accounts: [author] }
+            : [
+                {
+                  ...post,
+                  content: s,
+                  spoiler_text: warned ? s : '',
+                  visibility: direct ? 'direct' : 'public',
+                  hidden: marker,
+                  ...(field === 'quote' ? { quote: { quoted_status: embedded } } : {}),
+                  media_attachments: [{ description: s }],
+                },
+              ];
+      const count = calls.length;
+      const result = profileField
+        ? await tool('search', { q: 'a1', kind: 'accounts' })
+        : await tool('read', { source: 'tag:open' });
+      expect(calls).toHaveLength(count + 1);
+      if (field === 'server_error') expect(result.error).toBe('instance_unavailable');
+      else if (profileField)
+        expect(result.rows[0]).toMatchObject({
+          bio: { untrusted: visible(s) },
+          name: { untrusted: visible(s, 80) },
+        });
+      else {
+        warned = true;
+        const covered = (await tool('read', { source: 'tag:open' })).rows[0];
+        expect(covered?.['cw']).toEqual({ untrusted: visible(s, 120) });
+        // A feed shows the author's warning without what it covers.
+        for (const key of ['text', 'quote', 'alt']) expect(covered).not.toHaveProperty(key);
+        if (direct) expect(result.rows[0]).not.toHaveProperty('text');
+        else if (field === 'quote')
+          expect(result.rows[0]?.['quote']).toMatchObject({
+            text: { untrusted: Array.from(visible(s, 262144)).slice(0, 600).join('') },
+          });
+        else if (field === 'alt_text')
+          expect(result.rows[0]?.['alt']).toEqual([{ untrusted: visible(s, 60) }]);
+        else
+          expect(result.rows[0]?.['text']).toEqual({
+            untrusted: Array.from(visible(s, 262144)).slice(0, 600).join(''),
+          });
+      }
+      expect(JSON.stringify(result)).not.toContain(marker);
+    }
+    reply = () => [{ ...post, visibility: 'direct', content: marker }];
+    expect(JSON.stringify(await tool('read', { source: 'tag:open' }))).not.toContain(marker);
+    reply = () => [{ ...post, visibility: 'unknown' }];
+    expect((await tool('read', { source: 'tag:open' })).error).toBe('instance_unavailable');
+    for (const [status, code] of [
+      [429, 'rate_limited'],
+      [404, 'not_found'],
+      [401, 'insufficient_scope'],
+      [500, 'instance_unavailable'],
+    ] as const) {
+      reply = () => new Response(marker, { status, headers: { 'Retry-After': '99999' } });
+      expect(await tool('search', { q: 'test' })).toMatchObject({
+        error: code,
+        ...(status === 429 ? { retry_at: now + 3600 } : {}),
+      });
+    }
+    expect(JSON.stringify(calls)).not.toContain(marker);
+    expect(
+      visible(
+        '<style>hide</style><p>safe &amp; <a href="javascript:test">label</a></p><div hidden>hidden</div>',
+      ),
+    ).toBe('safe & label');
+  });
+});

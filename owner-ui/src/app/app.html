@@ -1,0 +1,75 @@
+<a class="usa-skipnav" href="#content">Skip to main content</a>
+<header>
+  <div class="masthead wrap">
+    <h1>
+      <svg width="42" height="42" viewBox="0 0 42 42" aria-hidden="true">
+        <rect width="42" height="42" rx="8" fill="#005ea2" />
+        <path
+          d="M21 7v6M10 14h22v15H20l-6 5v-5h-4z"
+          fill="none"
+          stroke="white"
+          stroke-width="2.5"
+          stroke-linejoin="round"
+        />
+        <path d="M16 20v4m10-4v4" stroke="#99deea" stroke-width="3" /></svg
+      >Good Bot <span>Owner console</span>
+    </h1>
+    <div class="actions">
+      @if (sessions.session(); as s) {
+        <span role="status"
+          >Signed in as <strong>{{ s.owner }}</strong>
+          @if (s.expiresAt) {
+            <br /><small>Sign-in expires {{ s.expiresAt * 1000 | date: 'mediumDate' }}</small>
+          }
+        </span>
+        <button
+          class="usa-button usa-button--outline"
+          type="button"
+          [disabled]="leaving()"
+          (click)="signOut()"
+        >
+          {{ leaving() ? 'Signing out…' : 'Sign out' }}
+        </button>
+      } @else if (sessions.unavailable()) {
+        <span role="status">Could not verify sign-in.</span>
+      } @else {
+        <span role="status">Not signed in.</span>
+      }
+    </div>
+  </div>
+  <nav aria-label="Owner console">
+    <ul class="wrap">
+      @for (item of nav(); track item.path) {
+        <li>
+          <a [routerLink]="item.path" routerLinkActive="active" ariaCurrentWhenActive="page">{{
+            item.label
+          }}</a>
+        </li>
+      }
+    </ul>
+  </nav>
+</header>
+<main class="wrap" id="content" tabindex="-1" #main>
+  @if (navigating()) {
+    <p role="status">Opening section…</p>
+  }
+  @if (problems.message(); as message) {
+    <app-notice kind="error" heading="Console error"
+      >{{ message }} <a class="usa-link" href="/">Reload console</a></app-notice
+    >
+  }
+  @if (problems.warning(); as warning) {
+    <app-notice kind="warning"
+      >{{ warning }}
+      <button
+        class="usa-button usa-button--unstyled"
+        type="button"
+        (click)="problems.warning.set('')"
+      >
+        Dismiss
+      </button></app-notice
+    >
+  }
+  <router-outlet />
+</main>
+<app-footer />

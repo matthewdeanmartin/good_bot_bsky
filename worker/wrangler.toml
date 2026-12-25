@@ -1,0 +1,115 @@
+name = "good-bot-bsky"
+main = "src/index.ts"
+# Capped by the workerd bundled with @cloudflare/vitest-pool-workers, so tests
+# and production share runtime semantics. Raise it together with that package.
+compatibility_date = "2026-08-22"
+
+# good_bot_bsky: Dot's Bluesky secretary behind a policy facade. See ../spec/README.md.
+#
+# Environments:
+#   top level      -> production ("good-bot-bsky")
+#   [env.staging]  -> staging    ("good-bot-bsky-staging")
+# An omitted ENV in the Makefile means production, so the dangerous direction is
+# the one you have to type (same convention as mawkingbird_auth).
+#
+# Top-level keys must stay above the `[[...]]` tables: in TOML every key after a
+# table header belongs to that table.
+workers_dev = true
+preview_urls = false
+
+[version_metadata]
+binding = "WORKER_VERSION"
+
+[[rules]]
+type = "Text"
+globs = ["**/*.md"]
+fallthrough = true
+
+# No `nodejs_compat`: web-standard APIs only (fetch, crypto.subtle, URL).
+
+[limits]
+# A sweep parses several megabytes of Bluesky JSON.
+cpu_ms = 200
+
+[observability]
+enabled = true
+
+# Invocation logs record full request URLs. OAuth callbacks carry codes in the
+# query string, so they stay off. SECURITY.md §3: no tokens or bodies in logs.
+[observability.logs]
+invocation_logs = false
+
+[triggers]
+crons = ["*/15 * * * *"]
+
+[[queues.producers]]
+binding = "PREP_QUEUE"
+queue = "good-bot-bsky-prep"
+
+[[queues.consumers]]
+queue = "good-bot-bsky-prep"
+max_batch_size = 1
+max_batch_timeout = 1
+
+[secrets]
+required = ["OWNER_ACTORS", "TOKEN_MASTER_KEY"]
+
+[vars]
+MCP_CLIENTS = "[]"
+MCP_REDIRECT_URI = "" # Exact callback for the preregistered good_bot_dot client.
+ENVIRONMENT = "production"
+# "true" adds timings to sweep results. Costs tokens, so staging only.
+DEBUG = "false"
+# The only origin allowed to call /owner/* (the localhost Owner UI, README §7).
+OWNER_UI_ORIGIN = "https://goodbot-bsky.local"
+# Dev only: accepts an MCP callback on http://127.0.0.1.
+ALLOW_HTTP_LOOPBACK = "false"
+
+# Secrets (never in this file; `make secrets ENV=...`):
+#   OWNER_ACTORS      owner handles, e.g. "me.bsky.social, proj.example.com"
+#   TOKEN_MASTER_KEY  base64 of 32 random bytes; wraps every stored Bluesky session
+
+# The deploy config is rendered from an ignored local profile. The test pool ignores
+# it and provisions a local SQLite database per test worker.
+[[d1_databases]]
+binding = "DB"
+database_name = "good_bot_bsky"
+database_id = "00000000-0000-0000-0000-000000000000"
+migrations_dir = "migrations"
+
+[env.staging]
+name = "good-bot-bsky-staging"
+workers_dev = true
+preview_urls = false
+
+[env.staging.version_metadata]
+binding = "WORKER_VERSION"
+
+[env.staging.triggers]
+crons = ["*/15 * * * *"]
+
+[[env.staging.queues.producers]]
+binding = "PREP_QUEUE"
+queue = "good-bot-bsky-prep-staging"
+
+[[env.staging.queues.consumers]]
+queue = "good-bot-bsky-prep-staging"
+max_batch_size = 1
+max_batch_timeout = 1
+
+[env.staging.secrets]
+required = ["OWNER_ACTORS", "TOKEN_MASTER_KEY"]
+
+[env.staging.vars]
+MCP_CLIENTS = "[]"
+MCP_REDIRECT_URI = ""
+ENVIRONMENT = "staging"
+DEBUG = "true"
+OWNER_UI_ORIGIN = "https://goodbot-bsky.local"
+ALLOW_HTTP_LOOPBACK = "false"
+
+[[env.staging.d1_databases]]
+binding = "DB"
+database_name = "good_bot_bsky_staging"
+database_id = "00000000-0000-0000-0000-000000000000"
+migrations_dir = "migrations"

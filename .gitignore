@@ -1,0 +1,95 @@
+# --- Secrets and local environment -----------------------------------------
+.dev.vars
+.dev.vars.*
+.env
+.env.*
+!.env.example
+.envrc
+secrets.txt
+*.secret
+*.pem
+*.key
+*.p8
+*.p12
+*.pfx
+# Signing keys and saved sessions, if one is ever exported for debugging
+*.jwk
+*.jwk.json
+*.jwks.json
+*.session.json
+# Rendered by make configure from private per-installation settings
+wrangler.*.local.toml
+.claude/settings.local.json
+.claude/worktrees/
+CLAUDE.local.md
+
+# --- Local data ------------------------------------------------------------
+# Local D1 state holds sealed tokens and real posts
+.wrangler/
+.run/
+*.sqlite*
+*.db
+*.db-shm
+*.db-wal
+# D1 dumps, Bluesky repo exports and account archives
+*.dump.sql
+/backups/
+/exports/
+*.car
+*.zip
+*.har
+
+# --- Dependencies ----------------------------------------------------------
+node_modules/
+.npm
+*.tgz
+
+# --- Build output and caches -----------------------------------------------
+dist/
+build/
+out/
+out-tsc/
+*.tsbuildinfo
+.angular/
+.vite/
+.cache/
+.temp/
+.eslintcache
+.stylelintcache
+vite.config.*.timestamp-*
+owner-ui/.generated/
+owner-ui/storybook-static/
+
+# --- Tests, coverage and diagnostics ---------------------------------------
+coverage/
+.nyc_output/
+*.lcov
+test-results/
+playwright-report/
+report.[0-9]*.[0-9]*.[0-9]*.[0-9]*.json
+.node_repl_history
+
+# --- Logs ------------------------------------------------------------------
+log/
+logs/
+*.log
+*.pid
+
+# --- Python helper scripts -------------------------------------------------
+__pycache__/
+*.py[codz]
+.venv
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# --- Editors and OS --------------------------------------------------------
+.idea/
+.vscode/
+*.swp
+*~
+tempCodeRunnerFile.py
+.DS_Store
+Thumbs.db
+desktop.ini
