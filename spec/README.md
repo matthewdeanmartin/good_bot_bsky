@@ -20,6 +20,8 @@ parts (roles, triage, sweep, budgets) is in the
 | B12 | **Only the newest message of each chat is collected per tick**, as on Mastodon. Several quick messages show as one. |
 | B13 | **No optional write permissions yet.** good_bot offers likes, mutes, follows and lists as opt-ins, but nothing uses them. Add each one with the feature that needs it. |
 
+The MCP endpoints serve per-request discovery and tool calls on protocol `2026-07-28`. Older clients can use their existing initialize handshake.
+
 ## Next
 
 1. A live trial: deploy to staging, sign in, connect a disposable account, check the

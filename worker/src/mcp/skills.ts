@@ -1,12 +1,9 @@
-import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import {
-  ErrorCode,
-  ListResourcesRequestSchema,
-  ListResourceTemplatesRequestSchema,
-  McpError,
-  ReadResourceRequestSchema,
+  type McpServer,
+  ProtocolError,
+  ProtocolErrorCode,
   SUPPORTED_PROTOCOL_VERSIONS,
-} from '@modelcontextprotocol/sdk/types.js';
+} from '@modelcontextprotocol/server';
 import { z } from 'zod';
 import text from '../../../.agents/skills/good-bot-bsky-reader/SKILL.md';
 import { sha256Hex } from '../util/b64';
@@ -22,8 +19,8 @@ const frontmatter = { name, description: header[1] };
 const resource = { uri, ...frontmatter, mimeType: 'text/markdown' };
 const complete = { resultType: 'complete', cacheScope: 'public', ttlMs: 300000 };
 export const readerCapabilities = {
-  tools: {},
-  resources: {},
+  tools: { listChanged: false },
+  resources: { listChanged: false },
   extensions: { 'io.modelcontextprotocol/skills': {} },
 };
 export const readerInstructions =
@@ -44,38 +41,40 @@ async function manifest() {
   };
 }
 function requireReader(requested: string) {
-  if (requested !== uri) throw new McpError(ErrorCode.InvalidParams, 'Unknown skill resource');
+  if (requested !== uri)
+    throw new ProtocolError(ProtocolErrorCode.InvalidParams, 'Unknown skill resource');
 }
-export function registerReader(
-  server: McpServer,
-  instructions: string,
+export function legacyReaderDiscovery(
   serverInfo: { name: string; version: string },
+  instructions: string,
 ) {
-  const rpc = server.server;
-  rpc.setRequestHandler(z.object({ method: z.literal('server/discover') }), () => ({
+  return {
     ...complete,
     supportedVersions: SUPPORTED_PROTOCOL_VERSIONS,
     capabilities: readerCapabilities,
     _meta: { 'io.modelcontextprotocol/serverInfo': serverInfo },
     instructions,
-  }));
-  rpc.setRequestHandler(z.object({ method: z.literal('skills/list') }), async () => ({
+  };
+}
+export function registerReader({ server: rpc }: McpServer) {
+  rpc.setRequestHandler('skills/list', { params: z.looseObject({}).optional() }, async () => ({
     ...complete,
     skills: [await manifest()],
   }));
   rpc.setRequestHandler(
-    z.object({ method: z.literal('skills/get'), params: z.object({ uri: z.string() }) }),
-    async ({ params }) => {
+    'skills/get',
+    { params: z.looseObject({ uri: z.string() }) },
+    async (params) => {
       requireReader(params.uri);
       return { ...complete, skill: await manifest() };
     },
   );
-  rpc.setRequestHandler(ListResourcesRequestSchema, () => ({ ...complete, resources: [resource] }));
-  rpc.setRequestHandler(ListResourceTemplatesRequestSchema, () => ({
+  rpc.setRequestHandler('resources/list', () => ({ ...complete, resources: [resource] }));
+  rpc.setRequestHandler('resources/templates/list', () => ({
     ...complete,
     resourceTemplates: [],
   }));
-  rpc.setRequestHandler(ReadResourceRequestSchema, ({ params }) => {
+  rpc.setRequestHandler('resources/read', ({ params }) => {
     requireReader(params.uri);
     return { ...complete, contents: [{ uri, mimeType: resource.mimeType, text }] };
   });

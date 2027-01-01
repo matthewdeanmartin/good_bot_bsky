@@ -995,6 +995,50 @@ describe('Reader tools', () => {
   });
 });
 describe('Dot authorization', () => {
+  it('serves current MCP discovery, skills and tools on Look', async () => {
+    const version = '2026-07-28';
+    const _meta = {
+      'io.modelcontextprotocol/protocolVersion': version,
+      'io.modelcontextprotocol/clientInfo': { name: 'probe', version: '1' },
+      'io.modelcontextprotocol/clientCapabilities': {},
+    };
+    const rpc = async (method: string, name?: string) => {
+      const headers = {
+        Accept: 'application/json, text/event-stream',
+        'Content-Type': 'application/json',
+        'MCP-Protocol-Version': version,
+        'Mcp-Method': method,
+        ...(name && { 'Mcp-Name': name }),
+        Authorization: 'Bearer ' + token,
+      };
+      const data = {
+        jsonrpc: '2.0',
+        id: 1,
+        method,
+        params: { _meta, ...(name && { name, arguments: {} }) },
+      };
+      const res = await request('/mcp/look', {
+        method: 'POST',
+        headers,
+        body: JSON.stringify(data),
+      });
+      expect(res.status).toBe(200);
+      const { result } = await res.json<{
+        result: Result & {
+          supportedVersions?: string[];
+          skills?: { uri: string }[];
+        };
+      }>();
+      return result;
+    };
+    expect((await rpc('server/discover')).supportedVersions).toContain(version);
+    expect((await rpc('tools/list')).tools?.map((t) => t.name)).toContain('server_info');
+    expect((await rpc('skills/list')).skills?.[0]?.uri).toContain('good-bot-bsky-reader');
+    const info = (await rpc('tools/call', 'server_info')).structuredContent.rows[0];
+    expect(info?.['connection']).toBe('look');
+    expect(info?.['protocol_versions']).toContain(version);
+  });
+
   it('serves a verifiable static reader skill only on Look, without a Bluesky request', async () => {
     const uri = 'skill://good-bot-bsky/good-bot-bsky-reader/SKILL.md';
     const capabilities = { resources: {}, extensions: { 'io.modelcontextprotocol/skills': {} } };

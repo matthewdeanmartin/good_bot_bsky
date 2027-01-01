@@ -12,3 +12,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Saved custom feeds and trending topics as sources, next to Home, lists, bookmarks, favourites, quotes, tags and watches.
 - Muted words, hidden posts, mutes, blocks, content labels and labelers from the Bluesky app apply to everything Dot reads.
 - A courier that sends private chats only, and gives the owner a copy before writing to anyone else.
+
+### Fixed
+- MCP clients can discover and call Bluesky tools directly on protocol 2026-07-28.
